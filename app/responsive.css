@@ -1,0 +1,128 @@
+/* Shared checkout and catalog adjustments for touch screens. */
+dialog {
+  box-sizing: border-box;
+  max-height: min(90dvh, calc(100dvh - 1.5rem));
+  overscroll-behavior: contain;
+}
+
+.store-header .brand {
+  min-width: 0;
+}
+
+.store-header .brand strong,
+.store-footer strong,
+.product-detail h2,
+.product-detail dd,
+.product-detail p {
+  overflow-wrap: anywhere;
+}
+
+.catalog-tools label,
+.product-detail > *,
+.product-card .product-meta > * {
+  min-width: 0;
+}
+
+.size-list button,
+.delivery-options button {
+  min-height: 44px;
+}
+
+@media (max-width: 760px) {
+  .catalog-tools .filters {
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+  }
+
+  .catalog-tools label {
+    flex: 1 1 135px;
+  }
+
+  .catalog-tools :is(input, select) {
+    width: 100%;
+    min-height: 44px;
+  }
+
+  .store-header nav a,
+  .product-link,
+  .catalog-tools .filters button {
+    min-height: 44px;
+  }
+
+  .store-header nav a {
+    align-items: center;
+    display: inline-flex;
+  }
+
+  .delivery-map .maplibregl-ctrl-group button {
+    width: 40px;
+    height: 40px;
+    line-height: 40px;
+  }
+
+  .panel-body :is(input:not([type=checkbox]), select, textarea) {
+    max-width: 100%;
+  }
+
+  .panel-body .row > label {
+    min-width: 0;
+  }
+}
+
+@media (max-width: 580px) {
+  .store-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding-block: .6rem;
+  }
+
+  .store-header nav {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: center;
+  }
+
+  .store-hero {
+    min-height: 375px;
+  }
+
+  .hero-content {
+    padding: 2.5rem 18px;
+  }
+
+  .hero-content h1 {
+    font-size: clamp(40px, 10.8vw, 65px);
+  }
+
+  .product-meta .row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .product-link {
+    justify-self: stretch;
+  }
+
+  dialog,
+  dialog.product-dialog {
+    margin: auto auto max(.5rem, env(safe-area-inset-bottom));
+    padding: 1rem;
+    width: calc(100% - 1rem);
+    max-width: none;
+  }
+
+  dialog .row.between {
+    gap: .55rem;
+  }
+
+  .product-detail > img {
+    max-height: 32dvh;
+  }
+
+  .delivery-options .filters button {
+    flex: 1 1 125px;
+  }
+
+  .store-footer a {
+    margin-left: 0;
+  }
+}
