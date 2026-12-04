@@ -1,6 +1,8 @@
 'use client';
 import {useEffect,useState} from 'react';
-import {db,getStoreSettings,money,storeDefaults} from '../data';
+import Link from 'next/link';
+import {createAdminClient,getStoreSettings,money,storeDefaults} from '../data';
+import {useOrderAlerts} from './order-alerts';
 import './panel.css';
 import './dashboard.css';
 
@@ -8,6 +10,28 @@ const blank={name:'',category:'Ropa',price:'',image:'',active:true,description:'
 const tabs=['Resumen','Productos','Pedidos','Tienda'];
 const orderStatuses=['pendiente','confirmado','vendido','cancelado','vencido'];
 const dateFormat=new Intl.DateTimeFormat('es-CO',{dateStyle:'medium',timeZone:'America/Bogota'});
+const db=createAdminClient();
+const orderFields='id,name,phone,method,address,reference,subtotal,shipping_cost,status,created_at,expires_at,order_items(product_id,name,size,qty)';
+const fetchOrders=()=>db.from('orders').select(orderFields).order('created_at',{ascending:false});
+function orderWhatsAppLink(order,settings){
+ const phone=order.phone.replace(/\D/g,'');
+ if(!/^573\d{9}$/.test(phone))return null;
+ const delivery=order.method==='domicilio';
+ if(delivery&&order.shipping_cost===null)return null;
+ const shipping=Number(order.shipping_cost)||0;
+ const summary=[
+  'Hola, '+order.name+'. Te escribimos de '+settings.name+' por tu pedido '+order.id.slice(0,8)+'.',
+  order.status==='confirmado'?'Tu pedido ha sido confirmado.':delivery?'Tu pedido fue despachado.':'Tu pedido está listo para recoger.',
+  ...order.order_items.map(item=>item.name+' · Talla '+item.size+' × '+item.qty),
+  'Subtotal: '+money(order.subtotal),
+  ['Domicilio: '+money(shipping)],
+  ...(delivery?['Dirección: '+(order.address||'Por confirmar')]:[]),
+  ...(delivery&&order.reference?['Referencia: '+order.reference]:[]),
+  ...(!delivery&&settings.pickup?['Recogida: '+settings.pickup]:[]),
+  'Total: '+money(Number(order.subtotal)+shipping)
+ ];
+ return 'https://wa.me/'+phone+'?text='+encodeURIComponent(summary.join('\n'));
+}
 function orderStatus(order){
  return ['pendiente','confirmado'].includes(order.status)&&Date.parse(order.expires_at)<=Date.now()?'vencido':order.status;
 }
@@ -18,31 +42,55 @@ export default function Admin(){
  const [orderFilter,setOrderFilter]=useState('Todos'),[productQuery,setProductQuery]=useState('');
  const [settings,setSettings]=useState(storeDefaults),[settingsError,setSettingsError]=useState('');
  const [settingsReady,setSettingsReady]=useState(false);
+ const [factor,setFactor]=useState(null),[enrollment,setEnrollment]=useState(null),[needsMfa,setNeedsMfa]=useState(false);
+ const [dispatch,setDispatch]=useState(null);
  async function refresh(){
   const [catalog,purchases]=await Promise.all([
    db.from('products').select('*,variants(size,stock)').order('name'),
-   db.from('orders').select('*,order_items(*)').order('created_at',{ascending:false})
+   fetchOrders()
   ]);
   if(catalog.error||purchases.error)throw new Error((catalog.error||purchases.error).message);
   setProducts(catalog.data);setOrders(purchases.data);
  }
+ async function refreshOrders(){
+  const {data,error}=await fetchOrders();
+  if(error)throw error;
+  setOrders(data);
+ }
  useEffect(()=>{
   if(!db)return;
-  const {data:{subscription}}=db.auth.onAuthStateChange((_event,session)=>setAccess(session?session.user.id:false));
+  if(new URLSearchParams(window.location.search).get('section')==='orders')setTab('Pedidos');
+  const {data:{subscription}}=db.auth.onAuthStateChange((event,session)=>{
+   if(event!=='TOKEN_REFRESHED')setAccess(session||false);
+  });
   return()=>subscription.unsubscribe();
  },[]);
  const [allowed,setAllowed]=useState(false);
+ const orderAlerts=useOrderAlerts(db,allowed?access?.user.id:null,refreshOrders);
  useEffect(()=>{
   setAllowed(false);
   setSettingsReady(false);
+  setNeedsMfa(false);setEnrollment(null);setFactor(null);
   if(!access)return;
   let active=true;
-  db.rpc('is_admin').then(async ({data,error})=>{
+  db.rpc('is_admin_member').then(async ({data,error})=>{
    if(!active)return;
-   if(error||!data){setMessage(error?.message||'Esta cuenta no tiene acceso de superadmin.');return;}
-   setAllowed(true);
+   if(error||!data){setMessage(error?.code==='PGRST202'?'Aplica checkout-security-migration.sql para activar la administración.':'Esta cuenta no tiene acceso de superadmin.');return;}
    try{
-    const [configuration]=await Promise.all([getStoreSettings(),refresh()]);
+    const level=await db.auth.mfa.getAuthenticatorAssuranceLevel();
+    if(!active)return;
+    if(level.error)throw level.error;
+    if(level.data.currentLevel!=='aal2'){
+     const factors=await db.auth.mfa.listFactors();
+     if(factors.error)throw factors.error;
+     if(active){setFactor(factors.data.totp[0]?.id||null);setNeedsMfa(true);}
+     return;
+    }
+    const authorization=await db.rpc('is_admin');
+    if(!active)return;
+    if(authorization.error||!authorization.data)throw new Error('No pudimos verificar los permisos de administración.');
+    setAllowed(true);
+    const [configuration]=await Promise.all([getStoreSettings(db),refresh()]);
     if(active){
      setSettings(configuration.data||storeDefaults);
      setSettingsError(configuration.error?.code==='42P01'||configuration.error?.code==='PGRST205'
@@ -88,16 +136,36 @@ export default function Admin(){
   const fields=new FormData(event.currentTarget);
   await run(async()=>{
    const {error}=await db.auth.signInWithPassword({email:fields.get('email'),password:fields.get('password')});
+   if(error)throw new Error('No se pudo iniciar sesión. Comprueba tus datos o inténtalo más tarde.');
+  });
+ }
+ async function setupMfa(){
+  await run(async()=>{
+   const {data,error}=await db.auth.mfa.enroll({factorType:'totp'});
    if(error)throw error;
+   setEnrollment(data.totp);setFactor(data.id);
+  });
+ }
+ async function verifyMfa(event){
+  event.preventDefault();
+  const code=new FormData(event.currentTarget).get('code');
+  await run(async()=>{
+   const {error}=await db.auth.mfa.challengeAndVerify({factorId:factor,code});
+   if(error)throw new Error('El código no es válido o expiró. Prueba el siguiente código.');
   });
  }
  async function update(event,id){
   event.preventDefault();
   const fields=new FormData(event.currentTarget);
   await run(async()=>{
-   const {error}=await db.rpc('update_order',{p_id:id,p_status:fields.get('status'),p_shipping:fields.get('shipping')?Number(fields.get('shipping')):null});
+   const status=fields.get('status');
+   const shipping=fields.get('shipping')?Number(fields.get('shipping')):null;
+   const order=orders.find(item=>item.id===id);
+   if(['confirmado','vendido'].includes(status)&&order?.method==='domicilio'&&shipping===null)throw new Error('Ingresa el valor de domicilio antes de confirmar o despachar.');
+   const {error}=await db.rpc('update_order',{p_id:id,p_status:status,p_shipping:shipping});
    if(error)throw error;
-   await refresh();setMessage('Pedido actualizado.');
+   if(status==='vendido'&&order)setDispatch({...order,status,shipping_cost:shipping});
+   await refresh();setMessage(status==='vendido'?'Pedido cerrado. Abre WhatsApp para enviar el resumen al cliente.':'Pedido actualizado.');
   });
  }
  function variant(index,key,value){setForm({...form,variants:form.variants.map((row,i)=>i===index?{...row,[key]:value}:row)});}
@@ -106,7 +174,7 @@ export default function Admin(){
   await run(async()=>{
    const fields=Object.fromEntries(Object.entries(settings).map(([key,value])=>[key,value.trim()]));
    if(!fields.name||!fields.city)throw new Error('Escribe el nombre y la ciudad de la tienda.');
-   const {data,error}=await db.from('store_settings').upsert({id:true,...fields}).select('name,city,intro,whatsapp,pickup,delivery_note').single();
+   const {data,error}=await db.from('store_settings').upsert({id:true,...fields}).select('name,city,intro,whatsapp,pickup,delivery_note,instagram,facebook').single();
    if(error)throw error;
    setSettings(data);setMessage('Cambios publicados en la tienda.');
   });
@@ -116,11 +184,18 @@ export default function Admin(){
  const revenue=sales.reduce((sum,o)=>sum+Number(o.subtotal)+Number(o.shipping_cost||0),0);
  const filteredOrders=orders.filter(order=>orderFilter==='Todos'||orderStatus(order)===orderFilter);
  const filteredProducts=products.filter(product=>product.name.toLowerCase().includes(productQuery.trim().toLowerCase()));
- return <div className="admin-shell"><header className="panel-header"><strong>{settingsReady&&!settingsError?settings.name:'Administración'}</strong><div className="row"><a href="/">Ver tienda</a>{access&&<button className="secondary" onClick={()=>{setMessage('');db.auth.signOut({scope:'local'});}}>Cerrar sesión</button>}</div></header><main className={'panel '+(allowed?'panel-ready':'panel-login')}>
+ return <div className="admin-shell"><header className="panel-header"><strong>{settingsReady&&!settingsError?settings.name:'Administración'}</strong><div className="row"><Link href="/">Ver tienda</Link>{access&&<button className="secondary" onClick={()=>{setMessage('');setAllowed(false);setDispatch(null);db.auth.signOut({scope:'local'});}}>Cerrar sesión</button>}</div></header><main className={'panel '+(allowed?'panel-ready':'panel-login')}>
  {allowed&&<nav className="panel-nav" aria-label="Panel de administración">{tabs.map(item=><button key={item} className={tab===item?'current':''} aria-current={tab===item?'page':undefined} onClick={()=>{setTab(item);setMessage('');}}>{item}{item==='Pedidos'&&pending>0&&<span className="nav-count">{pending}</span>}</button>)}</nav>}
  <section className="panel-body stack"><div className="panel-title"><h1>{allowed?tab:'Panel del superadmin'}</h1>{allowed&&tab==='Resumen'&&<button onClick={()=>{setTab('Productos');edit(blank);}}>Nuevo producto</button>}</div>
+ {allowed&&<div className="row between"><span className="muted">{orderAlerts.description}</span><button className="secondary" onClick={orderAlerts.enable} disabled={!orderAlerts.canEnable}>Activar avisos del dispositivo</button></div>}
+ {allowed&&orderAlerts.count>0&&<div className="entry row between" role="status"><strong>{orderAlerts.count===1?'Llegó un pedido nuevo':`Llegaron ${orderAlerts.count} pedidos nuevos`}</strong><button onClick={()=>{setTab('Pedidos');setOrderFilter('Todos');orderAlerts.clear();}}>Ver pedidos nuevos</button></div>}
  {!db&&<p>Configura Supabase para acceder al panel.</p>}
  {db&&access===false&&<form className="stack" onSubmit={signIn}><label>Correo<input name="email" type="email" required autoComplete="username"/></label><label>Contraseña<input name="password" type="password" required autoComplete="current-password"/></label><button disabled={busy}>Entrar</button></form>}
+ {needsMfa&&<div className="stack"><h2>Verificación en dos pasos</h2>
+  {!factor&&<button disabled={busy} onClick={setupMfa}>Configurar aplicación de autenticación</button>}
+  {enrollment&&<div className="stack"><p>Escanea este código con tu aplicación de autenticación.</p><img src={enrollment.qr_code} width="180" height="180" alt="Código QR de autenticación"/><details><summary>Ingresar la clave manualmente</summary><code>{enrollment.secret}</code></details></div>}
+  {factor&&<form className="stack" onSubmit={verifyMfa}><label>Código de 6 dígitos<input name="code" inputMode="numeric" autoComplete="one-time-code" required pattern="[0-9]{6}" maxLength={6}/></label><button disabled={busy}>Verificar código</button></form>}
+ </div>}
  {message&&<p role="status">{message}</p>}
  {allowed&&tab==='Resumen'&&<><div className="panel-metrics">
   <article className="entry"><span>Productos publicados</span><strong>{products.filter(p=>p.active).length}</strong></article>
@@ -150,17 +225,20 @@ export default function Admin(){
    <button className="secondary" type="button" onClick={()=>setForm({...form,variants:[...form.variants,{size:'',stock:0}]})}>Añadir talla</button><button disabled={busy}>Guardar producto</button>
   </form>}</>}
  {allowed&&tab==='Pedidos'&&<>
+  {dispatch&&<div className="entry stack" role="status"><strong>Pedido {dispatch.id.slice(0,8)} listo para avisar</strong><p>Confirma el envío del mensaje en WhatsApp.</p>{orderWhatsAppLink(dispatch,settings)&&<a className="cta" href={orderWhatsAppLink(dispatch,settings)} target="_blank" rel="noreferrer">Enviar detalles por WhatsApp</a>}</div>}
   <div className="panel-toolbar row between"><label>Filtrar por estado<select value={orderFilter} onChange={e=>setOrderFilter(e.target.value)}>{['Todos',...orderStatuses].map(status=><option key={status}>{status}</option>)}</select></label><button className="secondary" disabled={busy} onClick={()=>run(refresh)}>Actualizar pedidos</button></div>
   {!filteredOrders.length&&<p>{orders.length?'No hay pedidos con ese estado.':'Aún no hay pedidos.'}</p>}
   {filteredOrders.map(order=>{
    const status=orderStatus(order);
    const active=['pendiente','confirmado'].includes(status);
+   const whatsappLink=['confirmado','vendido'].includes(status)?orderWhatsAppLink(order,settings):null;
    return <article className="entry panel-order" key={order.id}><div className="row between"><div><h3>{order.name}</h3><p>{order.id.slice(0,8)} · {dateFormat.format(new Date(order.created_at))}</p></div><span className="order-status" data-status={status}>{status}</span></div>
     <p>{order.phone} · {order.method} · <strong>{money(order.subtotal)}</strong></p>{order.order_items.map(item=><p key={item.product_id+item.size}>{item.name} · {item.size} × {item.qty}</p>)}
     {order.address&&<p>{order.address}{order.reference&&' · '+order.reference}</p>}
-    {order.lat!==null&&order.lng!==null&&<a href={'https://www.openstreetmap.org/?mlat='+order.lat+'&mlon='+order.lng+'#map=18/'+order.lat+'/'+order.lng} target="_blank" rel="noreferrer">Ver ubicación compartida</a>}
     {!active&&order.method==='domicilio'&&order.shipping_cost!==null&&<p>Domicilio {money(order.shipping_cost)}</p>}
-    {active&&<form className="row" onSubmit={event=>update(event,order.id)}><label>Estado<select name="status" defaultValue={order.status}><option>pendiente</option><option>confirmado</option><option>vendido</option><option>cancelado</option></select></label>{order.method==='domicilio'&&<label>Domicilio en COP<input name="shipping" type="number" min="0" max="2147483647" defaultValue={order.shipping_cost??''}/></label>}<button disabled={busy}>Actualizar</button></form>}
+    {whatsappLink&&<a className="secondary cta" href={whatsappLink} target="_blank" rel="noreferrer">{status==='confirmado'?'Confirmar pedido al cliente':'Avisar por WhatsApp'}</a>}
+    {status==='confirmado'&&!whatsappLink&&<div className="stack"><button className="secondary" disabled>Confirmar pedido al cliente</button><p>{order.method==='domicilio'&&order.shipping_cost===null?'Guarda el valor del domicilio para preparar la confirmación.':'El pedido no tiene un número de WhatsApp válido.'}</p></div>}
+    {active&&<form className="row" onSubmit={event=>update(event,order.id)}><label>Estado<select name="status" defaultValue={order.status}><option value="pendiente">Pendiente</option><option value="confirmado">Confirmado</option><option value="vendido">{order.method==='domicilio'?'Despachar pedido':'Cerrar recogida'}</option><option value="cancelado">Cancelar</option></select></label>{order.method==='domicilio'&&<label>Domicilio en COP<input name="shipping" type="number" min="0" max="2147483647" defaultValue={order.shipping_cost??''}/></label>}<button disabled={busy}>Guardar pedido</button></form>}
    </article>;
   })}
  </>}
@@ -172,6 +250,8 @@ export default function Admin(){
   <label>Ciudad o zona de atención<input required maxLength={80} value={settings.city} onChange={e=>setSettings({...settings,city:e.target.value})}/></label>
   <label>Texto de portada<textarea rows={2} maxLength={250} value={settings.intro} onChange={e=>setSettings({...settings,intro:e.target.value})}/></label>
   <label>WhatsApp comercial<input type="tel" pattern="573[0-9]{9}" placeholder="573001234567" value={settings.whatsapp} onChange={e=>setSettings({...settings,whatsapp:e.target.value})}/></label>
+  <label>Usuario de Instagram (sin @)<input pattern="[A-Za-z0-9_.]{1,30}" maxLength={30} value={settings.instagram} onChange={e=>setSettings({...settings,instagram:e.target.value})}/></label>
+  <label>Usuario de Facebook<input pattern="[A-Za-z0-9_.\-]{1,80}" maxLength={80} value={settings.facebook} onChange={e=>setSettings({...settings,facebook:e.target.value})}/></label>
   <h2>Entregas</h2>
   <label>Dirección e instrucciones de recogida<textarea rows={3} maxLength={500} value={settings.pickup} onChange={e=>setSettings({...settings,pickup:e.target.value})}/></label>
   <label>Nota de domicilio<textarea rows={3} maxLength={500} value={settings.delivery_note} onChange={e=>setSettings({...settings,delivery_note:e.target.value})}/></label>

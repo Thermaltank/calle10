@@ -23,8 +23,7 @@ dialog {
   min-width: 0;
 }
 
-.size-list button,
-.delivery-options button {
+.size-list button {
   min-height: 44px;
 }
 
@@ -52,12 +51,6 @@ dialog {
   .store-header nav a {
     align-items: center;
     display: inline-flex;
-  }
-
-  .delivery-map .maplibregl-ctrl-group button {
-    width: 40px;
-    height: 40px;
-    line-height: 40px;
   }
 
   .panel-body :is(input:not([type=checkbox]), select, textarea) {
@@ -116,10 +109,6 @@ dialog {
 
   .product-detail > img {
     max-height: 32dvh;
-  }
-
-  .delivery-options .filters button {
-    flex: 1 1 125px;
   }
 
   .store-footer a {

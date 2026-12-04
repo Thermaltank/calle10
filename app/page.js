@@ -1,4 +1,5 @@
 import {cache} from 'react';
+import {cookies} from 'next/headers';
 import {createClient} from '@supabase/supabase-js';
 import {examples,getStoreSettings,storeDefaults} from './data';
 import Store from './storefront';
@@ -32,7 +33,7 @@ export async function generateMetadata(){
 }
 
 export default async function Home(){
- const data=await getPageData();
+ const [data,preferences]=await Promise.all([getPageData(),cookies()]);
  if(!data.settings)return <main><section><h1>Tienda</h1><p>No pudimos cargar la configuración. Recarga la página para volver a intentarlo.</p></section></main>;
- return <Store {...data}/>;
+ return <Store {...data} initialLanguage={preferences.get('calle10-language')?.value==='en'?'en':'es'}/>;
 }
